@@ -20,6 +20,8 @@ type Api = 'anthropic-messages' | 'openai-completions' | 'openai-responses'
 type WireEvent = string | { event: string; data: string }
 
 const SPACED = '{"value": "a", "list": [1, 2]}'
+const REPEATED_KEY = '{"value":"first","value":"second"}'
+const ROUNDED_NUMBER = '{"value":9007199254740993}'
 
 function completionsEvents(raw: string, stop: 'tool_calls' | 'length' = 'tool_calls'): WireEvent[] {
   return [
@@ -123,6 +125,19 @@ describe('completed tool-call arguments through the public runtime', () => {
     expect(assembler.finish).toEqual({ kind: 'tool-calls' })
     expect(assembler.blocks()).toContainEqual(expect.objectContaining({ type: 'tool-call', arguments: SPACED }))
     expect(() => { assembler.seal() }).not.toThrow()
+  })
+
+  it.each([
+    ['anthropic-messages', 'repeat a key', anthropicEvents(REPEATED_KEY)],
+    ['openai-completions', 'repeat a key', completionsEvents(REPEATED_KEY)],
+    ['openai-responses', 'repeat a key', responsesEvents(REPEATED_KEY, REPEATED_KEY)],
+    ['anthropic-messages', 'hold a number that parsing rounds', anthropicEvents(ROUNDED_NUMBER)],
+    ['openai-completions', 'hold a number that parsing rounds', completionsEvents(ROUNDED_NUMBER)],
+    ['openai-responses', 'hold a number that parsing rounds', responsesEvents(ROUNDED_NUMBER, ROUNDED_NUMBER)],
+  ] as const)('%s refuses to seal a stream whose arguments %s', async (api, _name, events) => {
+    const { assembler } = await collect(api, [...events])
+    expect(assembler.finish).toEqual({ kind: 'tool-calls' })
+    expect(() => { assembler.seal() }).toThrow('Invalid assistant stream')
   })
 
   it('refuses to seal a stream whose final arguments differ from its deltas', async () => {
@@ -246,6 +261,26 @@ describe('completed tool-call arguments through the public runtime', () => {
     expect(executions).toBe(1)
     expect(server.requests).toHaveLength(2)
     expect(agent.session.snapshotEvents().find(event => event.type === 'turn/end')).toMatchObject({ data: { reason: { kind: 'completed' } } })
+  })
+
+  it.each([REPEATED_KEY, ROUNDED_NUMBER])('does not run a tool call whose arguments change when parsed: %s', async (raw) => {
+    const server = await mockServer([{ events: completionsEvents(raw) }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    registerAdapter(ctx, 'openai-completions', server.url)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    let executions = 0
+    ctx.effect(() => ctx.tools.register(defineContentToolFixture({
+      name: 'count', description: 'Count executions', parameters: {},
+      async execute() { executions++; return [{ type: 'text', text: 'counted' }] },
+    })))
+    const agent = await loop.create(brandString<SessionId>('changed-arguments'), { provider: 'fixture', model: 'm' })
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'count once' }] }))
+    await agent.whenIdle()
+    expect(executions).toBe(0)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'tool/call')).toEqual([])
+    expect(agent.session.snapshotEvents().find(event => event.type === 'turn/end')).toMatchObject({ data: { reason: { kind: 'error' } } })
   })
 
   it('retries malformed completed arguments under the default retry codes and completes the turn', async () => {
